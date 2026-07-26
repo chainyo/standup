@@ -8,6 +8,8 @@
     <string>Standup</string>
     <key>CFBundleExecutable</key>
     <string>Standup</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.chainyo.standup</string>
     <key>CFBundleInfoDictionaryVersion</key>
