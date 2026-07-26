@@ -33,3 +33,7 @@ swift build
 ```
 
 Open `Package.swift` in Xcode for editing and debugging.
+
+The editable 1024px app-icon master is stored at
+`Resources/AppIcon.png`; the packaged macOS icon is
+`Resources/AppIcon.icns`.
