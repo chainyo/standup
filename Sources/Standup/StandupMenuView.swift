@@ -101,21 +101,31 @@ struct StandupMenuView: View {
             return .yellow
         case .allowed:
             return .green
-        case .denied:
+        case .needsSettings:
+            return .orange
+        case .denied, .unavailable:
             return .red
         }
     }
 
     @ViewBuilder
     private var permissionStatus: some View {
-        if reminders.permission == .denied {
+        switch reminders.permission {
+        case .denied:
             Button("Enable notifications") {
                 reminders.openNotificationSettings()
             }
             .buttonStyle(.plain)
             .font(.system(size: 11, weight: .medium, design: .rounded))
             .foregroundStyle(.red)
-        } else {
+        case .needsSettings:
+            Button("Enable alerts & sound") {
+                reminders.openNotificationSettings()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium, design: .rounded))
+            .foregroundStyle(.orange)
+        case .checking, .allowed, .unavailable:
             Text(reminders.permission.label)
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .foregroundStyle(.secondary)

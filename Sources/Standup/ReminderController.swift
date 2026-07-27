@@ -1,14 +1,17 @@
 import AppKit
 import Combine
+import OSLog
 import ServiceManagement
 import UserNotifications
 
-private let reminderNotificationIdentifier = "standup.reminder"
+private let reminderNotificationIdentifierPrefix = "standup.reminder"
 
 enum NotificationPermission: Equatable {
     case checking
     case allowed
+    case needsSettings
     case denied
+    case unavailable
 
     var label: String {
         switch self {
@@ -16,8 +19,12 @@ enum NotificationPermission: Equatable {
             return "Checking notifications"
         case .allowed:
             return "Reminder active"
+        case .needsSettings:
+            return "Enable alerts & sound"
         case .denied:
             return "Notifications disabled"
+        case .unavailable:
+            return "Reminder unavailable"
         }
     }
 }
@@ -29,7 +36,7 @@ private final class NotificationPresenter: NSObject, UNUserNotificationCenterDel
         withCompletionHandler completionHandler:
             @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .sound])
+        completionHandler([.banner, .list, .sound])
     }
 }
 
@@ -43,6 +50,10 @@ final class ReminderController: ObservableObject {
 
     private let notificationCenter = UNUserNotificationCenter.current()
     private let notificationPresenter = NotificationPresenter()
+    private let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.chainyo.standup",
+        category: "reminders"
+    )
     private var workspaceObservers: [NSObjectProtocol] = []
     private var applicationObserver: NSObjectProtocol?
     private var ticker: Timer?
@@ -78,14 +89,13 @@ final class ReminderController: ObservableObject {
             return
         }
 
-        resetCountdown()
         Task { [weak self] in
-            await self?.scheduleNotificationIfAllowed()
+            await self?.restartReminderSchedule()
         }
     }
 
     func refreshNotificationPermission() {
-        guard permission == .denied, !isSleeping else {
+        guard !isSleeping else {
             return
         }
 
@@ -94,12 +104,19 @@ final class ReminderController: ObservableObject {
                 return
             }
 
-            let settings = await notificationCenter.notificationSettings()
-            guard Self.isAuthorized(settings.authorizationStatus) else {
+            let currentPermission = await notificationPermission()
+            permission = currentPermission
+
+            guard currentPermission == .allowed else {
+                cancelPendingNotifications()
+                nextReminderDate = nil
+                remainingText = "Unavailable"
                 return
             }
 
-            await startAwakeSession()
+            if nextReminderDate == nil {
+                await scheduleNextNotification()
+            }
         }
     }
 
@@ -145,9 +162,8 @@ final class ReminderController: ObservableObject {
             object: nil,
             queue: .main
         ) { _ in
-            UNUserNotificationCenter.current().removePendingNotificationRequests(
-                withIdentifiers: [reminderNotificationIdentifier]
-            )
+            UNUserNotificationCenter.current()
+                .removeAllPendingNotificationRequests()
         }
     }
 
@@ -162,7 +178,7 @@ final class ReminderController: ObservableObject {
     private func startAwakeSession() async {
         isSleeping = false
         startTicker()
-        await scheduleNotificationIfAllowed()
+        await restartReminderSchedule()
     }
 
     private func stopForSleep() {
@@ -170,77 +186,103 @@ final class ReminderController: ObservableObject {
         nextReminderDate = nil
         remainingText = "Paused"
         stopTicker()
-        notificationCenter.removePendingNotificationRequests(
-            withIdentifiers: [reminderNotificationIdentifier]
-        )
+        cancelPendingNotifications()
     }
 
-    private func scheduleNotificationIfAllowed() async {
-        notificationCenter.removePendingNotificationRequests(
-            withIdentifiers: [reminderNotificationIdentifier]
-        )
+    private func restartReminderSchedule() async {
+        cancelPendingNotifications()
+        nextReminderDate = nil
+        remainingText = "Starting…"
+        await scheduleNextNotification()
+    }
 
-        let settings = await notificationCenter.notificationSettings()
-        var isAuthorized = Self.isAuthorized(settings.authorizationStatus)
+    private func scheduleNextNotification() async {
+        let currentPermission = await notificationPermission()
+        permission = currentPermission
 
-        if settings.authorizationStatus == .notDetermined {
-            isAuthorized = (try? await notificationCenter.requestAuthorization(
-                options: [.alert, .sound]
-            )) ?? false
-        }
-
-        guard isAuthorized else {
-            permission = .denied
+        guard currentPermission == .allowed else {
             nextReminderDate = nil
             remainingText = "Unavailable"
             return
         }
 
-        permission = .allowed
-        resetCountdown()
+        let interval = ReminderSchedule.interval(for: intervalMinutes)
+        let scheduledDate = Date().addingTimeInterval(interval)
 
         let content = UNMutableNotificationContent()
         content.title = "Time to stand up"
         content.body = "Move for a minute, stretch, and reset."
         content.sound = .default
+        content.threadIdentifier = "standup.reminders"
 
         let trigger = UNTimeIntervalNotificationTrigger(
-            timeInterval: ReminderSchedule.interval(for: intervalMinutes),
-            repeats: true
+            timeInterval: interval,
+            repeats: false
         )
         let request = UNNotificationRequest(
-            identifier: reminderNotificationIdentifier,
+            identifier: Self.makeNotificationIdentifier(),
             content: content,
             trigger: trigger
         )
 
         do {
             try await notificationCenter.add(request)
+            nextReminderDate = scheduledDate
+            updateRemainingText()
+            logger.info(
+                "Scheduled reminder for \(scheduledDate, privacy: .public)"
+            )
         } catch {
-            permission = .denied
+            logger.error(
+                "Failed to schedule reminder: \(error.localizedDescription, privacy: .public)"
+            )
+            permission = .unavailable
             nextReminderDate = nil
             remainingText = "Unavailable"
         }
     }
 
-    private static func isAuthorized(
-        _ status: UNAuthorizationStatus
-    ) -> Bool {
-        switch status {
+    private func notificationPermission() async -> NotificationPermission {
+        var settings = await notificationCenter.notificationSettings()
+
+        if settings.authorizationStatus == .notDetermined {
+            _ = try? await notificationCenter.requestAuthorization(
+                options: [.alert, .sound]
+            )
+            settings = await notificationCenter.notificationSettings()
+        }
+
+        switch settings.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
-            return true
+            guard settings.alertSetting == .enabled,
+                  settings.alertStyle != .none,
+                  settings.soundSetting == .enabled
+            else {
+                return .needsSettings
+            }
+            return .allowed
         case .notDetermined, .denied:
-            return false
+            return .denied
         @unknown default:
-            return false
+            return .unavailable
         }
     }
 
-    private func resetCountdown() {
-        nextReminderDate = Date().addingTimeInterval(
-            ReminderSchedule.interval(for: intervalMinutes)
-        )
-        updateRemainingText()
+    private func cancelPendingNotifications() {
+        notificationCenter.removeAllPendingNotificationRequests()
+    }
+
+    private static func makeNotificationIdentifier() -> String {
+        "\(reminderNotificationIdentifierPrefix).\(UUID().uuidString)"
+    }
+
+    private func scheduleFollowingNotification() {
+        nextReminderDate = nil
+        remainingText = "Starting…"
+
+        Task { [weak self] in
+            await self?.scheduleNextNotification()
+        }
     }
 
     private func startTicker() {
@@ -268,17 +310,21 @@ final class ReminderController: ObservableObject {
             return
         }
 
-        guard var nextReminderDate else {
-            remainingText = permission == .denied ? "Unavailable" : "Starting…"
+        guard let nextReminderDate else {
+            switch permission {
+            case .denied, .needsSettings, .unavailable:
+                remainingText = "Unavailable"
+            case .checking, .allowed:
+                remainingText = "Starting…"
+            }
             return
         }
 
-        let interval = ReminderSchedule.interval(for: intervalMinutes)
-        while nextReminderDate <= now {
-            nextReminderDate = nextReminderDate.addingTimeInterval(interval)
+        guard nextReminderDate > now else {
+            scheduleFollowingNotification()
+            return
         }
 
-        self.nextReminderDate = nextReminderDate
         remainingText = ReminderSchedule.remainingText(
             until: nextReminderDate,
             now: now
